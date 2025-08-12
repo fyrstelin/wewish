@@ -1,14 +1,16 @@
 {
   "compilerOptions": {
-    "lib": ["es6"],
-    "module": "commonjs",
-    "noImplicitReturns": true,
-    "outDir": "lib",
-    "sourceMap": true,
-    "target": "es6"
+    "target": "ES2022",                  // Node 20 supports ES2022
+    "module": "NodeNext",                  // Use modern ES modules
+    "moduleResolution": "NodeNext",      // For Node ESM resolution
+    "outDir": "lib",                      // Output folder
+    "rootDir": "src",                     // Input folder
+    "esModuleInterop": true,              // Allow default imports from CJS
+    "forceConsistentCasingInFileNames": true,
+    "strict": true,                       // Enable all strict checks
+    "skipLibCheck": true,                 // Faster builds
+    "types": ["node"]                     // Node's built-in types
   },
-  "compileOnSave": true,
-  "include": [
-    "src"
-  ]
+  "include": ["src"],
+  "exclude": ["node_modules", "lib"]
 }

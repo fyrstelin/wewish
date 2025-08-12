@@ -23,11 +23,12 @@ export const pushToFactory = (app: admin.app.App) => async (userIds: ReadonlyArr
         user.tokens.map(token => ({ id: user.id, token}))
     ), [] as ReadonlyArray<{id: string, token: string}>);
 
-    const response = await fcm.sendToDevice(users.map(x => x.token), {
+    const response = await fcm.sendEach(users.map(user => ({
+        token: user.token,
         data
-    });
+    })));
 
-    await Promise.all(response.results
+    await Promise.all(response.responses
         .map((result, i) => ({ result, user: users[i]}))
         .map(({ result, user }) => result.error && [
             'messaging/invalid-registration-token',

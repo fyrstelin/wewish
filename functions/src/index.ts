@@ -1,40 +1,25 @@
-import * as functions from 'firebase-functions'
+import * as functions from 'firebase-functions/v1'
 import * as admin from 'firebase-admin';
 
-import { spawn } from 'ts-process-promises';
+import { spawn } from 'child_process';
 import { dirname, basename, join} from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 
-import axios, { AxiosResponse } from 'axios';
-import * as cheerio from 'cheerio';
+import { Cheerio, load } from 'cheerio';
 import { URL } from 'url';
-// import { migrate } from './migrations';
 import { pushToFactory } from './fcm-pusher'
-
 import { createHash } from 'crypto'
+import { nanoid } from 'nanoid'
+import { Readable } from 'stream';
 
 const app = admin.initializeApp();
 
-
-// migrate(app)
-//     .then(() => console.log('Migrated succesfully.'))
-//     .catch(() => console.error('Could not migrate.'));
-
 const pushTo = pushToFactory(app);
 
-const ID_CHARS = '1234567890abcdefghijklmnopqrstuvwxyz';
 
 type Dictionary<T> = {
   [key: string]: T
-}
-
-const Id = (size = 32) => {
-  let id = '';
-  for (let i = 0; i < size; i++) {
-    id += ID_CHARS[Math.floor(Math.random() * ID_CHARS.length)];
-  }
-  return id;
 }
 
 const db = app.database();
@@ -75,11 +60,12 @@ export type addWish = {
 
 
 const get = (() => {
-  type Candidate = (x: cheerio.Cheerio) => string
-  const _ = (selector: string, toString?: (x: cheerio.Cheerio) => string): Candidate =>
-    (e: cheerio.Cheerio) => {
+  type Candidate = (doc: Cheerio<any>) => string | undefined
+
+  const _ = (selector: string, toString?: (x: Cheerio<any>) => string | undefined): Candidate =>
+    (e: Cheerio<any>) => {
       const x = e.find(selector);
-      const format = toString || ((y: cheerio.Cheerio) => y.text());
+      const format = toString || ((y: Cheerio<any>) => y.text());
       if (x.length > 0) {
         const res = format(x);
         return res;
@@ -87,9 +73,9 @@ const get = (() => {
       return undefined;
     }
 
-  const any: Candidate = () => null;
+  const any: Candidate = () => undefined;
 
-  const getIt = (field: string, ...candidates: ReadonlyArray<Candidate>) => (e: cheerio.Cheerio) => {
+  const getIt = (field: string, ...candidates: ReadonlyArray<Candidate>) => (e: Cheerio<any>) => {
     for (const candidate of candidates) {
       const x = candidate(e);
       if (x !== undefined) return x;
@@ -146,14 +132,14 @@ export const addWish = functions
       throw new functions.https.HttpsError('permission-denied', `You do not own ${wishlistId}`);
     }
 
-    const response = await axios.get(url.href, {
-      timeout: 1000,
+    const response = await fetch(url.href, {
       headers: {
-        'User-Agent': 'WeWish.app/2.0'
-      }
+        'User-Agent': 'wewish.app/3.0'
+      },
+      signal: AbortSignal.timeout(1000)
     })
 
-    const $ = cheerio.load(response.data, {
+    const $ = load(await response.text(), {
       xmlMode: true
     })
 
@@ -163,7 +149,7 @@ export const addWish = functions
     const cat = category || get.category(head);
     const href = get.url(head) || url.href
 
-    const wishId = Id(8);
+    const wishId = nanoid(8);
 
     await db.ref().update({
       [`/wishlists/${wishlistId}/wishes/${wishId}`]: true,
@@ -190,35 +176,33 @@ export const addWish = functions
       });
 
     if (imageUrl) {
-      const imgResponse = await axios.get(imageUrl, {
-        responseType: 'stream'
-      })
-      const contentType = imgResponse.headers['Content-Type']
-      const file = bucket.file(`uploads/${Id(32)}`)
+      const imgResponse = await fetch(imageUrl)
+      const contentType = imgResponse.headers.get('Content-Type') ?? ''
+      const file = bucket.file(`uploads/${nanoid()}`)
      
       const stream = file.createWriteStream({
         contentType,
         metadata: {
           metadata: {
-            'firebaseStorageDownloadTokens': Id(32),
+            'firebaseStorageDownloadTokens': nanoid(),
             'wish-id': wishId
           }
         }
       })
 
-      await new Promise((r, q) => imgResponse.data
+      await new Promise((r, q) => Readable.fromWeb(imgResponse.body as any)
           .pipe(stream)
           .on('finish', r)
           .on('error', q))
     }
   })
 
-type redeemInvite = { code: string };
+type RedeemInvite = { code: string };
 export const redeemInvite = functions
-  .region('europe-west1', 'us-central1')
-  .https.onCall(async (data: redeemInvite, ctx) => {
+  .region('europe-west1')
+  .https.onCall(async (data: RedeemInvite, ctx) => {
     if (ctx.auth) {
-      if (!data && !data.code) {
+      if (!data) {
         throw new functions.https.HttpsError('invalid-argument', 'provide code');
       }
       const wishlistIdRef = await db.ref(`/invites/${data.code}`).once('value');
@@ -239,7 +223,7 @@ export const redeemInvite = functions
 
 type resetWishlist = { listId: string };
 export const resetWishlist = functions
-  .region('europe-west1', 'us-central1')
+  .region('europe-west1')
   .https.onCall(async (data: resetWishlist, ctx) => {
     if (ctx.auth) {
       if (!data || !data.listId) {
@@ -297,7 +281,7 @@ export const handleImageUpload = functions
   .storage.object().onFinalize(async data => {
     const filePath = data.name;
 
-    if (dirname(filePath) !== 'uploads') {
+    if (!filePath || dirname(filePath) !== 'uploads') {
       return;
     }
 
@@ -305,12 +289,15 @@ export const handleImageUpload = functions
 
     const tmpFilePath = join(os.tmpdir(), fileName);
     const tmpThumbPath = join(os.tmpdir(), `thumb_${fileName}`);
-    const file = bucket.file(data.name);
+    const file = bucket.file(filePath);
 
-    const metadata = await file.getMetadata()
+    const { metadata } = await file.getMetadata()
       .then(([x]) => x);
 
-    const wishId = metadata.metadata['wish-id'];
+    if (!metadata)
+      throw new Error('No metadata found');
+
+    const wishId = metadata['wish-id'];
 
     if (!wishId) {
       throw new Error('No wishId found');
@@ -325,7 +312,7 @@ export const handleImageUpload = functions
         md5Hash: undefined
       }
     }).then(([x]) =>
-      `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(x.name)}?alt=media&token=${metadata.metadata['firebaseStorageDownloadTokens']}`
+      `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(x.name)}?alt=media&token=${metadata['firebaseStorageDownloadTokens']}`
     );
 
     try {
@@ -371,23 +358,21 @@ const htmlTemplate = (() => {
     const now = new Date()
 
     if (now > validUntil) {
-      console.log('fetching HTML')
-      const response = await axios.get('https://wewish.app/index.html', {
+      const response = await fetch('https://wewish.app/index.html', {
         headers: {
           'If-None-Match': templateEtag
         },
-        responseType: 'text'
-      }).catch(() => null as AxiosResponse)
+      })
 
       if (response) {
-        const cacheControl: string = response.headers['cache-control'] ?? ''
+        const cacheControl: string = response.headers.get('cache-control') ?? ''
         maxAge = parseInt((cacheControl
           .split(',')
           .map(x => x.split('='))
           .find(([key, value]) => key === 'max-age' && value) ?? ['', '60'])[1])
 
-        templateEtag = response.headers['etag']
-        template = response.data
+        templateEtag = response.headers.get('etag') ?? ''
+        template = await response.text();
       } else {
         maxAge *= 1.2
       }
@@ -403,23 +388,25 @@ const htmlTemplate = (() => {
 const html = async (meta: { [key: string]: string }) => {
   const template = await htmlTemplate()
 
-  const doc = cheerio.load(template, {
-    xmlMode: true
-  })
+  const doc = load(template)
 
   const head = doc('head')
 
   for (const [property, value] of Object.entries(meta)) {
-    const tag = cheerio('<meta>')
+    const metaTag = load('<meta>', null, false)
+    const tag = metaTag('meta')
     tag.attr('property', property)
     tag.attr('content', value)
-    head.append(tag)
+    head.append(metaTag.html())
   }
   
   return doc.html()
 }
 
-export const host = functions.https.onRequest(async (req, res) => {
+export const host = functions
+  .region('europe-west1', 'us-central1')
+  .https
+  .onRequest(async (req, res) => {
   const match = req.path.match(/^\/wishlists\/(\w+)/)
 
   const meta = {
